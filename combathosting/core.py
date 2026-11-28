@@ -898,7 +898,7 @@ def apply_update(staged: str):
     me = os.getpid()
     if IS_WIN:
         cmd = Path(os.environ.get("TEMP", ".")) / f"combathosting-update-{me}.cmd"
-        cmd.write_text("\r\n".join([
+        cmd.write_text("\n".join([
             "@echo off", ":wait",
             f'tasklist /FI "PID eq {me}" 2>nul | find " {me} " >nul',
             "if not errorlevel 1 ( ping -n 2 127.0.0.1 >nul & goto wait )",
@@ -906,8 +906,15 @@ def apply_update(staged: str):
             f'move /y "{staged}" "{target}" >nul',
             f'if errorlevel 1 move /y "{target}.old" "{target}" >nul',
             f'start "" "{target}"',
-            '(goto) 2>nul & del "%~f0"']) + "\r\n", encoding="mbcs")
-        subprocess.Popen(["cmd.exe", "/c", str(cmd)], creationflags=NO_WINDOW | 0x00000008)  # DETACHED_PROCESS
+            '(goto) 2>nul & del "%~f0"']) + "\n", encoding="mbcs", newline="\r\n")
+        # Run hidden and detached; break away from any job object so the swap survives this process exiting.
+        for flags in (NO_WINDOW | 0x00000200 | 0x01000000, NO_WINDOW | 0x00000200):  # NEW_PROCESS_GROUP, BREAKAWAY_FROM_JOB
+            try:
+                subprocess.Popen(["cmd.exe", "/c", str(cmd)], creationflags=flags, close_fds=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                break
+            except OSError:
+                continue
     else:
         sh = Path("/tmp") / f"combathosting-update-{me}.sh"
         if IS_MAC:
