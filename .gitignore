@@ -1,0 +1,28 @@
+# Build output
+build/
+dist/
+release/
+*.spec
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Minecraft server data - never commit worlds, jars, logs or player lists
+world*/
+*.jar
+*.zip
+logs/
+crash-reports/
+backups/
+_runtime/
+server.properties
+*.json.bak
+whitelist.json
+ops.json
+banned-*.json
+usercache.json
+eula.txt
+server.pid
+command-history.txt
+*.log
