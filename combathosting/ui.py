@@ -154,7 +154,7 @@ class NewServerDialog(QDialog):
         form.addRow("Port", pr)
         v.addLayout(form)
         er = QHBoxLayout(); self.eula = QCheckBox("I accept the Minecraft EULA"); er.addWidget(self.eula)
-        lk = QLabel('<a href="https://aka.ms/MinecraftEULA" style="color:%s">(read it)</a>' % T.ACCENT); lk.setOpenExternalLinks(True)
+        lk = QLabel('<a href="https://aka.ms/MinecraftEULA" style="color:%s">(read it)</a>' % T.ACCENT_L); lk.setOpenExternalLinks(True)
         er.addWidget(lk); er.addStretch(); v.addLayout(er)
         self.status = muted(""); v.addWidget(self.status)
         self.bar = QProgressBar(); self.bar.setVisible(False); v.addWidget(self.bar)
@@ -300,7 +300,7 @@ class RailButton(QToolButton):
         self._icon(False)
 
     def _icon(self, on):
-        self.setIcon(T.rail_icon(self.kind, T.ACCENT if on else T.MUTED))
+        self.setIcon(T.rail_icon(self.kind, T.ACCENT_L if on else T.MUTED))
 
 
 class CmdLine(QLineEdit):
@@ -360,7 +360,7 @@ class MainWindow(QMainWindow):
         top = QFrame(); top.setObjectName("topbar"); top.setFixedHeight(66)
         tl = QHBoxLayout(top); tl.setContentsMargins(14, 6, 14, 6); tl.setSpacing(10)
         lg = QLabel(); lg.setPixmap(T.logo_pixmap(40)); tl.addWidget(lg)
-        wm = QLabel(f'<span style="font-weight:700; letter-spacing:2px">COMBAT</span><span style="color:{T.ACCENT}; font-weight:700; letter-spacing:2px">HOSTING</span>')
+        wm = QLabel(f'<span style="font-weight:700; letter-spacing:2px">COMBAT</span><span style="color:{T.ACCENT_L}; font-weight:700; letter-spacing:2px">HOSTING</span>')
         wm.setFont(T.font(12)); tl.addWidget(wm)
         sep = QFrame(); sep.setFixedSize(1, 36); sep.setStyleSheet(f"background:{T.BORDER}"); tl.addSpacing(6); tl.addWidget(sep); tl.addSpacing(4)
         self.chip_area = QScrollArea(); self.chip_area.setWidgetResizable(True); self.chip_area.setFrameShape(QFrame.Shape.NoFrame)
@@ -446,7 +446,7 @@ class MainWindow(QMainWindow):
         w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(28, 22, 28, 22); v.setSpacing(10)
         self.c_title = heading("Console"); v.addWidget(self.c_title)
         self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setFont(T.font(10, mono=True)); self.log.setMaximumBlockCount(5000)
-        self.log.setStyleSheet(f"QPlainTextEdit {{ background: #0E1013; color: #CFD8CF; border: 1px solid {T.BORDER}; border-radius: 8px; padding: 8px; }}")
+        self.log.setStyleSheet(f"QPlainTextEdit {{ background: {T.LOG_BG}; color: {T.TEXT}; border: 1px solid {T.BORDER}; border-radius: 12px; padding: 8px; }}")
         v.addWidget(self.log, 1)
         h = QHBoxLayout(); self.cmd = CmdLine(self); self.cmd.setFont(T.font(11, mono=True))
         self.cmd.setPlaceholderText("Type a command (e.g. op YourName, say hello). Up/Down = previous commands")
@@ -1570,6 +1570,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME); app.setOrganizationName(APP_NAME)
     app.setStyle("Fusion")
+    app.setPalette(T.palette())
     app.setStyleSheet(T.QSS); app.setFont(T.font(10))
     app.setWindowIcon(T.app_icon())
     shots = os.environ.get("CH_SCREENSHOT_DIR")
