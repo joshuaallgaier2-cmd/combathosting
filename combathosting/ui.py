@@ -728,17 +728,38 @@ class MainWindow(QMainWindow):
         self.scan(); self.rebuild_chips(); self.select(self.servers[0] if self.servers else None)
 
     def import_server(self):
-        p = QFileDialog.getExistingDirectory(self, "Choose an existing server folder (it stays where it is)", str(Path.home()))
+        p = QFileDialog.getExistingDirectory(self, "Choose an existing server folder", str(Path.home()))
         if not p:
             return
         d = Path(p).resolve()
-        if not (any(d.glob("*.jar")) or (d / "server.properties").exists()):
-            if choice(self, "Import", "That folder has no server jar or server.properties. Import it anyway?", ["Import", "Cancel"]) != 0:
-                return
-        if any(Path(s.dir).resolve() == d for s in self.servers):
+        root = Path(self.cfg.root_folder).resolve()
+        existing = next((s for s in self.servers if Path(s.dir).resolve() == d), None)
+        if existing is not None and not existing.linked:
             return msg(self, "That server is already in the list.")
-        if d.parent == Path(self.cfg.root_folder).resolve():
-            self.scan(); self.rebuild_chips(); return
+        if existing is None:
+            if not (any(d.glob("*.jar")) or (d / "server.properties").exists()):
+                if choice(self, "Import", "That folder has no server jar or server.properties. Import it anyway?", ["Import", "Cancel"]) != 0:
+                    return
+            if d.parent == root:
+                self.scan(); self.rebuild_chips(); return
+        can_move = not core._is_inside(root, d)
+        if can_move:
+            how = choice(self, "Import a server",
+                         f"How should CombatHosting add '{d.name}'?\n\n"
+                         f"Keep it where it is: uses the folder in place:\n{d}\n\n"
+                         f"Move into servers folder: moves the whole folder into\n{root}\nso all your servers live in one place.",
+                         ["Keep it where it is", "Move into servers folder", "Cancel"], [None, "ghost", None])
+        else:
+            how = 0 if choice(self, "Import a server", f"'{d.name}' can only stay where it is, because your servers folder is inside it.",
+                              ["Keep it where it is", "Cancel"]) == 0 else 2
+        if how == 0:
+            if existing is not None:
+                return msg(self, "That server is already in the list.")
+            self._link_in_place(d)
+        elif how == 1:
+            self._move_into_root(d, root, existing)
+
+    def _link_in_place(self, d):
         name = d.name if core.valid_server_name(d.name) else "Imported server"
         self.cfg.linked.append({"path": str(d), "name": name}); self.cfg.save()
         self.scan(); self.rebuild_chips()
@@ -746,6 +767,99 @@ class MainWindow(QMainWindow):
         if s:
             self._intro_log(s); self.request_switch(s)
             msg(self, f"'{name}' was added. Its files stay in:\n{d}\n\nIf it is already running from another program, CombatHosting shows it as 'Running elsewhere' and won't touch it.")
+
+    def _ask_move_name(self, d, root):
+        """Folder name to use inside the servers folder; asks when the name is taken. None = cancelled."""
+        name = d.name
+        if not (root / name).exists():
+            return name
+        sug = core.unique_folder_name(root, name)
+        c = choice(self, "Name already used",
+                   f"There is already a folder called '{name}' in the servers folder:\n{root / name}\n\nGive the moved server a different name?",
+                   [f"Use '{sug}'", "Pick another name", "Cancel"], [None, "ghost", None])
+        if c == 0:
+            return sug
+        if c != 1:
+            return None
+        while True:
+            n, ok = QInputDialog.getText(self, "Name for the moved server", "New name (letters, numbers, spaces, - _ ( )):", text=sug)
+            if not ok:
+                return None
+            n = n.strip()
+            if not core.valid_server_name(n):
+                msg(self, "That name isn't allowed. Use up to 40 letters, numbers, spaces, - _ ( ), starting with a letter or number.")
+            elif (root / n).exists():
+                msg(self, f"'{n}' is already used in the servers folder. Pick another name.")
+            else:
+                return n
+
+    def _run_move(self, src, dst):
+        """Run the move off the UI thread with a small busy dialog. Returns (warning, error)."""
+        box = QDialog(self); box.setWindowTitle("Moving server"); box.setModal(True)
+        box.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        lay = QVBoxLayout(box); lay.setContentsMargins(20, 18, 20, 18); lay.setSpacing(10)
+        h = QLabel("Moving server..."); h.setFont(T.font(12, True)); lay.addWidget(h)
+        lay.addWidget(muted("Please wait. Copying between drives can take a while for big worlds. Don't close CombatHosting."))
+        bar = QProgressBar(); bar.setRange(0, 0); lay.addWidget(bar)
+        box.setMinimumWidth(420)
+        res = {}
+        def work():
+            try:
+                res["warn"] = core.move_server_folder(src, dst)
+            except Exception as e:
+                res["err"] = str(e)
+        th = threading.Thread(target=work, daemon=True); th.start()
+        box.open()
+        while th.is_alive():
+            QApplication.processEvents(); time.sleep(0.03)
+        box.close()
+        return res.get("warn", ""), res.get("err", "")
+
+    def _move_into_root(self, d, root, existing):
+        reason = ""
+        if existing is not None and existing.running:
+            reason = "CombatHosting is running this server right now."
+        elif existing is not None and existing.update_external():
+            reason = f"This server is running outside CombatHosting (PID {existing.external_pid})."
+        else:
+            reason = core.folder_in_use(d)
+        if reason:
+            c = choice(self, "Can't move a running server",
+                       f"{reason}\n\nMoving a server while it runs could damage its world, so CombatHosting won't move it. "
+                       "Stop the server and try again, or add it where it is.",
+                       ["Add it where it is" if existing is None else "OK", "Cancel"] if existing is None else ["OK"])
+            if c == 0 and existing is None:
+                self._link_in_place(d)
+            return
+        name = self._ask_move_name(d, root)
+        if name is None:
+            return
+        new = root / name
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        warn, err = self._run_move(d, new)
+        if err:
+            c = choice(self, "Couldn't move the server",
+                       f"{err}\n\nYour server is still at:\n{d}",
+                       ["Add it where it is", "Cancel"] if existing is None else ["OK"])
+            if c == 0 and existing is None:
+                self._link_in_place(d)
+            return
+        keep = [core._norm(d), core._norm(new)]
+        self.cfg.linked = [x for x in self.cfg.linked if core._norm(x["path"]) not in keep]
+        if core._norm(self.cfg.last_server or "x") == core._norm(d):
+            self.cfg.last_server = str(new)
+        self.cfg.save()
+        self.scan(); self.rebuild_chips()
+        s = next((x for x in self.servers if core._norm(x.dir) == core._norm(new)), None)
+        if s:
+            self._intro_log(s); self.request_switch(s)
+        text = f"'{name}' was moved into your servers folder.\n\nNew location:\n{new}"
+        if warn:
+            text += "\n\n" + warn
+        msg(self, text, "Server moved")
 
     def new_server(self):
         d = NewServerDialog(self)
