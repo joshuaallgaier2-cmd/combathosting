@@ -36,8 +36,10 @@ jobs:
       - name: Set up Linux build environment
         if: ${{ matrix.container }}
         run: |
+          # Retries + --fix-missing guard against transient mirror 404s (this is what broke run 46119939150)
+          echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl binutils \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing --no-install-recommends ca-certificates curl binutils \
             libglib2.0-0 libgl1 libegl1 libfontconfig1 libfreetype6 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 \
             libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
             libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libxcb-shm0 libxcb-sync1 \

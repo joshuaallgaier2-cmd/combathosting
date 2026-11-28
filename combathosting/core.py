@@ -1,6 +1,7 @@
 """CombatHosting core: everything that isn't UI. Works on Windows, macOS and Linux."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -498,6 +499,128 @@ SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-()]{0,39}$")
 
 def valid_server_name(n: str) -> bool:
     return bool(SERVER_NAME_RE.match(n)) and not n.endswith(" ")
+
+
+def _norm(p) -> str:
+    return os.path.normcase(os.path.abspath(str(p)))
+
+
+def _is_inside(child, parent) -> bool:
+    c, p = _norm(child), _norm(parent)
+    return c == p or c.startswith(p.rstrip("\\/") + os.sep)
+
+
+def folder_in_use(folder) -> str:
+    """Why a server folder can't safely be moved right now ("" = looks idle).
+    Checks the server.pid marker and any Java process whose working folder, command line or open files are in the folder."""
+    folder = Path(folder)
+    pf = folder / "server.pid"
+    try:
+        if pf.exists():
+            lines = pf.read_text(encoding="utf-8-sig", errors="replace").split()
+            pid = int(lines[0]) if lines and lines[0].isdigit() else 0
+            if pid > 0 and psutil.pid_exists(pid):
+                p = psutil.Process(pid)
+                if is_java_proc(p) and p.create_time() <= pf.stat().st_mtime + 15:
+                    return f"A Java server is running from this folder (PID {pid})."
+    except Exception:
+        pass
+    key = _norm(folder)
+    for p in psutil.process_iter():
+        try:
+            if not is_java_proc(p):
+                continue
+            try:
+                if _is_inside(p.cwd(), folder):
+                    return f"A Java process (PID {p.pid}) is running in this folder."
+            except (psutil.AccessDenied, OSError):
+                pass
+            try:
+                if any(key in _norm(a) or key in os.path.normcase(a) for a in p.cmdline()):
+                    return f"A Java process (PID {p.pid}) is using files from this folder."
+            except (psutil.AccessDenied, OSError):
+                pass
+            try:
+                if any(_is_inside(f.path, folder) for f in p.open_files()):
+                    return f"A Java process (PID {p.pid}) has files open in this folder."
+            except (psutil.AccessDenied, OSError):
+                pass
+        except psutil.Error:
+            continue
+    return ""
+
+
+def unique_folder_name(root, base: str) -> str:
+    """'Name' if free in root, else 'Name (2)', 'Name (3)', ... (kept within the 40 character name limit)."""
+    root = Path(root)
+    if not (root / base).exists():
+        return base
+    n = 2
+    while True:
+        suffix = f" ({n})"
+        cand = base[: max(1, 40 - len(suffix))].rstrip() + suffix
+        if not (root / cand).exists():
+            return cand
+        n += 1
+
+
+def _snapshot(folder: Path) -> dict:
+    """Relative path -> size (None for folders) for everything under folder."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(folder):
+        for n in dirnames:
+            out[os.path.relpath(os.path.join(dirpath, n), folder)] = None
+        for n in filenames:
+            fp = os.path.join(dirpath, n)
+            out[os.path.relpath(fp, folder)] = os.lstat(fp).st_size
+    return out
+
+
+def _is_cross_device(e: OSError) -> bool:
+    return getattr(e, "winerror", None) == 17 or e.errno == errno.EXDEV
+
+
+def move_server_folder(src, dst) -> str:
+    """Move a server folder to dst (which must not exist yet). Returns a warning text ("" when everything went fine).
+    Same drive: one atomic rename. Different drive: copy to a hidden temporary folder next to dst, verify every file
+    and size, rename it into place, and only then delete the original. Any failure before that point removes the
+    partial copy and leaves the original untouched. Raises OSError/RuntimeError with a readable message."""
+    src, dst = Path(src).resolve(), Path(dst)
+    dst = dst.parent.resolve() / dst.name
+    if dst.exists():
+        raise RuntimeError(f"'{dst.name}' already exists in the servers folder.")
+    if _is_inside(dst, src):
+        raise RuntimeError("The servers folder is inside the server folder you are moving.")
+    try:
+        os.rename(src, dst)  # atomic on one drive; never leaves a half-moved folder
+        return ""
+    except OSError as e:
+        if not _is_cross_device(e):
+            raise OSError(f"Windows/the system wouldn't let the folder be moved ({e.strerror or e}). "
+                          "Close anything that is using its files (a console window, an editor, File Explorer) and try again. Nothing was changed.") from e
+    tmp = dst.parent / f".moving-{dst.name}"
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        shutil.copytree(src, tmp, symlinks=True)
+        if _snapshot(src) != _snapshot(tmp):
+            raise RuntimeError("The copy didn't match the original, so nothing was moved.")
+        os.rename(tmp, dst)
+    except RuntimeError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(f"{e} The original folder was left exactly as it was.") from e
+    except BaseException as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if isinstance(e, Exception):
+            reason = getattr(e, "strerror", None) or str(e)
+            raise OSError(f"Copying to the new location failed ({reason}). The original folder was left exactly as it was.") from e
+        raise
+    failed = []
+    shutil.rmtree(src, onerror=lambda f, p, ex: failed.append(p))
+    if failed or src.exists():
+        return (f"The server was copied and checked at its new location, but the original folder couldn't be fully deleted:\n{src}\n"
+                "Delete it yourself once nothing is using it.")
+    return ""
 
 
 class Server:
