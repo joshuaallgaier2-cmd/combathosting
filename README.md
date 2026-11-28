@@ -12,7 +12,7 @@
 |----|----------|-------|
 | Windows 10/11 | [CombatHosting-Windows.exe](https://github.com/joshuaallgaier2-cmd/combathosting/releases/latest/download/CombatHosting-Windows.exe) | One file, nothing to install |
 | macOS 13+ (Apple Silicon) | [CombatHosting-macOS.zip](https://github.com/joshuaallgaier2-cmd/combathosting/releases/latest/download/CombatHosting-macOS.zip) | Unzip, then drag CombatHosting.app to Applications |
-| Linux x64 (Ubuntu 22.04+, Debian 11+ or similar) | [CombatHosting-Linux](https://github.com/joshuaallgaier2-cmd/combathosting/releases/latest/download/CombatHosting-Linux) | One file, run `chmod +x` first |
+| Linux x64 (Ubuntu 22.04+, Debian 12+ or similar) | [CombatHosting-Linux](https://github.com/joshuaallgaier2-cmd/combathosting/releases/latest/download/CombatHosting-Linux) | One file, run `chmod +x` first |
 
 All releases: <https://github.com/joshuaallgaier2-cmd/combathosting/releases>
 

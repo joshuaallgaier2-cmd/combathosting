@@ -22,9 +22,9 @@ jobs:
           - os: windows-latest
           - os: macos-latest
           - os: ubuntu-latest
-            # Build inside an older Debian so the Linux binary runs on glibc 2.31+
-            # (Ubuntu 22.04+, Debian 11+, Fedora 34+, Mint 21+ ...).
-            container: python:3.12-bullseye
+            # Build inside Ubuntu 22.04 so the Linux binary runs on glibc 2.35+
+            # (Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ ...), not only on the newest distros.
+            container: ubuntu:22.04
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     steps:
@@ -33,16 +33,18 @@ jobs:
         if: ${{ !matrix.container }}
         with:
           python-version: "3.12"
-      - name: Install Linux build libraries
+      - name: Set up Linux build environment
         if: ${{ matrix.container }}
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends binutils libglib2.0-0 libgl1 libegl1 libfontconfig1 libfreetype6 \
-            libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
-            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 \
-            libxcb-shm0 libxcb-sync1 libxcb-render0 libxrender1
-          # PySide6 6.10+ needs glibc 2.34; 6.9 runs on 2.28+
-          python -m pip install "PySide6-Essentials==6.9.3"
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl binutils \
+            libglib2.0-0 libgl1 libegl1 libfontconfig1 libfreetype6 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 \
+            libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libxcb-shm0 libxcb-sync1 \
+            libxcb-render0 libxrender1
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+          uv venv --seed --python 3.12 /opt/venv
+          echo /opt/venv/bin >> "$GITHUB_PATH"
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pyinstaller pillow
       - name: Build
