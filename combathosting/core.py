@@ -1011,7 +1011,8 @@ def check_latest_release() -> dict:
     want = asset_name_for_os()
     asset = next((a for a in r.get("assets", []) if a.get("name") == want), None)
     return {"tag": r.get("tag_name", ""), "url": r.get("html_url", ""), "notes": r.get("body") or "",
-            "asset": asset["browser_download_url"] if asset else "", "size": asset["size"] if asset else 0}
+            "asset": asset["browser_download_url"] if asset else "", "size": asset["size"] if asset else 0,
+            "digest": (asset.get("digest") or "") if asset else ""}
 
 
 def is_newer(tag: str) -> bool:
@@ -1038,6 +1039,48 @@ def app_install_path() -> Path | None:
     return exe
 
 
+def verify_download(path: Path, info: dict) -> None:
+    """Check the downloaded update against the size and SHA-256 that GitHub publishes for the release asset."""
+    size = int(info.get("size") or 0)
+    if size and Path(path).stat().st_size != size:
+        raise RuntimeError(f"The download is incomplete or damaged ({Path(path).stat().st_size} of {size} bytes). Try again.")
+    digest = (info.get("digest") or "").lower()
+    if digest.startswith("sha256:"):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != digest[7:]:
+            raise RuntimeError("The download doesn't match the checksum published with the release. Try again.")
+
+
+def clean_launch_env(base: dict | None = None) -> dict:
+    """Environment for starting the new app: without the variables a PyInstaller one-file app leaves behind.
+    If they leak into the new exe it reuses the old app's _MEI temp folder (deleted when the old app exits) and fails with
+    'Failed to load Python DLL'. PYINSTALLER_RESET_ENVIRONMENT=1 makes it a fresh top-level app."""
+    env = dict(os.environ if base is None else base)
+    for k in list(env):
+        if k.upper().startswith(("_MEI", "_PYI")) or k.upper() in ("_MEIPASS2", "PYINSTALLER_RESET_ENVIRONMENT"):
+            env.pop(k, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def processes_to_wait_for() -> list:
+    """This process plus its one-file bootloader parent(s): the parent owns the _MEI folder and is the same exe."""
+    pids = [os.getpid()]
+    try:
+        me = psutil.Process()
+        exe = os.path.normcase(me.exe())
+        par = me.parent()
+        while par is not None and os.path.normcase(par.exe()) == exe and par.pid not in pids:
+            pids.append(par.pid)
+            par = par.parent()
+    except Exception:
+        pass
+    return pids
+
+
 def download_update(info: dict, prog: dict):
     try:
         target = app_install_path()
@@ -1052,6 +1095,7 @@ def download_update(info: dict, prog: dict):
         if IS_MAC:
             z = Path("/tmp") / "CombatHosting-update.zip"
             download(info["asset"], z, "Downloading update", prog)
+            verify_download(z, info)
             out = Path("/tmp") / "CombatHosting-update"
             shutil.rmtree(out, ignore_errors=True)
             subprocess.run(["ditto", "-x", "-k", str(z), str(out)], check=True)
@@ -1059,6 +1103,11 @@ def download_update(info: dict, prog: dict):
             prog["staged"] = str(app)
         else:
             download(info["asset"], stage, "Downloading update", prog)
+            try:
+                verify_download(stage, info)
+            except Exception:
+                stage.unlink(missing_ok=True)
+                raise
             data = stage.read_bytes()[:4]
             ok = data[:2] == b"MZ" if IS_WIN else data == b"\x7fELF"
             if not ok or stage.stat().st_size < 1_000_000:
@@ -1072,38 +1121,59 @@ def download_update(info: dict, prog: dict):
     prog["done"] = True
 
 
+def build_windows_update_script(me_pids: list, target, staged, script_path) -> str:
+    """The .cmd that waits for the old app, swaps the exe (with retries and rollback) and starts the new one."""
+    waits = []
+    for i, pid in enumerate(me_pids):
+        waits += [f":wait{i}", f'tasklist /FI "PID eq {pid}" 2>nul | find " {pid} " >nul', f"if errorlevel 1 goto done{i}",
+                  "ping -n 2 127.0.0.1 >nul", f"goto wait{i}", f":done{i}"]
+    return "\n".join(["@echo off", "setlocal", "set PYINSTALLER_RESET_ENVIRONMENT=1", 'set "_MEIPASS2="'] + waits + [
+        "rem the old one-file bootloader needs a moment to delete its temp folder",
+        "ping -n 3 127.0.0.1 >nul",
+        "set tries=0",
+        ":swap",
+        f'move /y "{target}" "{target}.old" >nul 2>&1',
+        "if not errorlevel 1 goto place",
+        "set /a tries+=1",
+        "if %tries% geq 20 goto restart_old",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto swap",
+        ":place",
+        f'move /y "{staged}" "{target}" >nul 2>&1',
+        "if not errorlevel 1 goto launch",
+        f'move /y "{target}.old" "{target}" >nul 2>&1',
+        ":restart_old",
+        ":launch",
+        f'start "" "{target}"',
+        '(goto) 2>nul & del "%~f0"']) + "\n"
+
+
 def apply_update(staged: str):
     """Swap in the new version after this process exits, then start it. Only the app restarts."""
     target = app_install_path()
     me = os.getpid()
+    env = clean_launch_env()
     if IS_WIN:
         cmd = Path(os.environ.get("TEMP", ".")) / f"combathosting-update-{me}.cmd"
-        cmd.write_text("\n".join([
-            "@echo off", ":wait",
-            f'tasklist /FI "PID eq {me}" 2>nul | find " {me} " >nul',
-            "if not errorlevel 1 ( ping -n 2 127.0.0.1 >nul & goto wait )",
-            f'move /y "{target}" "{target}.old" >nul',
-            f'move /y "{staged}" "{target}" >nul',
-            f'if errorlevel 1 move /y "{target}.old" "{target}" >nul',
-            f'start "" "{target}"',
-            '(goto) 2>nul & del "%~f0"']) + "\n", encoding="mbcs", newline="\r\n")
+        cmd.write_text(build_windows_update_script(processes_to_wait_for(), target, staged, cmd), encoding="mbcs", newline="\r\n")
         # Run hidden and detached; break away from any job object so the swap survives this process exiting.
         for flags in (NO_WINDOW | 0x00000200 | 0x01000000, NO_WINDOW | 0x00000200):  # NEW_PROCESS_GROUP, BREAKAWAY_FROM_JOB
             try:
-                subprocess.Popen(["cmd.exe", "/c", str(cmd)], creationflags=flags, close_fds=True,
+                subprocess.Popen(["cmd.exe", "/c", str(cmd)], creationflags=flags, close_fds=True, env=env,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 break
             except OSError:
                 continue
     else:
         sh = Path("/tmp") / f"combathosting-update-{me}.sh"
+        waits = "\n".join(f"while kill -0 {pid} 2>/dev/null; do sleep 1; done" for pid in processes_to_wait_for())
         if IS_MAC:
-            swap = f'rm -rf "{target}.old"; mv "{target}" "{target}.old" && mv "{staged}" "{target}" && rm -rf "{target}.old"; open "{target}"'
+            swap = f'rm -rf "{target}.old"; mv "{target}" "{target}.old" && mv "{staged}" "{target}" || mv "{target}.old" "{target}"; open "{target}"'
         else:
-            swap = f'mv -f "{staged}" "{target}" && chmod +x "{target}"; nohup "{target}" >/dev/null 2>&1 &'
-        sh.write_text(f'#!/bin/sh\nwhile kill -0 {me} 2>/dev/null; do sleep 1; done\n{swap}\nrm -f "$0"\n', encoding="utf-8")
+            swap = f'cp -f "{target}" "{target}.old" 2>/dev/null; mv -f "{staged}" "{target}" || mv -f "{target}.old" "{target}"; chmod +x "{target}"; nohup "{target}" >/dev/null 2>&1 &'
+        sh.write_text(f'#!/bin/sh\n{waits}\nsleep 2\n{swap}\nrm -f "$0"\n', encoding="utf-8")
         os.chmod(sh, 0o755)
-        subprocess.Popen(["/bin/sh", str(sh)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["/bin/sh", str(sh)], start_new_session=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def cleanup_old_update():
