@@ -432,6 +432,63 @@ def port_free(port: int) -> bool:
         s.close()
 
 
+def port_owner(port: int) -> str:
+    """Name of the program listening on a TCP port (e.g. 'java.exe (PID 1234)'), or '' when unknown."""
+    try:
+        for c in psutil.net_connections(kind="tcp"):
+            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port and c.pid:
+                try:
+                    return f"{psutil.Process(c.pid).name()} (PID {c.pid})"
+                except psutil.Error:
+                    return f"another program (PID {c.pid})"
+    except Exception:
+        pass
+    return ""
+
+
+def parse_port(value):
+    """Whole number 1-65535 from text/int, else None."""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if 1 <= n <= 65535 else None
+
+
+def next_free_port(start: int, used: dict, skip_bind: bool = False) -> int:
+    """First port after `start` that isn't configured for another server and can be bound on this computer."""
+    for p in list(range(max(1, start + 1), 65536)) + list(range(1024, max(1025, start))):
+        if p not in used and (skip_bind or port_free(p)):
+            return p
+    return start
+
+
+def port_problem(port, used: dict, props: dict | None = None, skip_bind: bool = False) -> str:
+    """Why `port` can't be used for a server ("" = fine). `used` maps port -> name of the CombatHosting server that has it."""
+    n = parse_port(port)
+    if n is None:
+        return "The port must be a whole number from 1 to 65535."
+    if n in used:
+        return f"Port {n} is already set for your server '{used[n]}'."
+    if props and str(props.get("enable-rcon", "")).lower() == "true" and str(props.get("rcon.port", "")).strip() == str(n):
+        return f"Port {n} is this server's RCON port. Pick a different game port."
+    if not skip_bind and not port_free(n):
+        who = port_owner(n)
+        return f"Port {n} is already in use on this computer by {who or 'another program'}."
+    return ""
+
+
+def set_server_port(d, port: int) -> None:
+    """Write server-port to server.properties. query.port is moved along when it followed the old game port."""
+    d = Path(d)
+    props = read_props(d)
+    changes = {"server-port": str(int(port))}
+    old = props.get("server-port", "25565").strip()
+    if "query.port" in props and props["query.port"].strip() in (old, ""):
+        changes["query.port"] = str(int(port))
+    save_props(d, changes)
+
+
 # ---------------------------------------------------------------- server process
 class ServerProcess:
     def __init__(self):

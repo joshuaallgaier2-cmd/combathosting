@@ -61,6 +61,7 @@ QPushButton:disabled {{ color: #6B7380; background: #1F2227; }}
 QPushButton#primary {{ background: {ACCENT}; color: #FFFFFF; border: none; font-weight: 600; }}
 QPushButton#primary:hover {{ background: {ACCENT_L}; }}
 QPushButton#primary:pressed {{ background: {ACCENT_D}; }}
+QPushButton#primary:disabled {{ background: #232A44; color: #7C86A8; }}
 QPushButton#danger {{ background: {DANGER}; color: white; border: none; font-weight: 600; }}
 QPushButton#danger:hover {{ background: #E85050; }}
 QPushButton#ghost {{ background: transparent; border: 1px solid {BORDER}; }}

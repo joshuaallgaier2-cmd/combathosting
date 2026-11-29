@@ -34,8 +34,8 @@ CombatHosting isn't code-signed, so your OS will warn you the first time:
 - **Many servers, one window.** Pick a folder (default `~/CombatHosting`); every folder inside it is one server. The bar at the top switches between them.
 - **Run servers side by side.** When you switch away from a running server you choose: stop it, keep it running in parallel, or cancel. Each server has its own process, console and status.
 - **New-server wizard.** Name, Minecraft version (from Mojang's official list), Vanilla or Fabric (with Fabric API), RAM, seed and EULA. Everything is downloaded for you, including the right Java (Eclipse Temurin) if you don't have it.
-- **Import existing servers** without moving them. Servers already running from another program are detected, shown as "Running elsewhere", and never stopped by CombatHosting.
-- **Automatic ports.** New servers get a free port, and port clashes are caught before starting.
+- **Import existing servers**: keep them where they are, or move them into the CombatHosting servers folder (never while running; a different-drive move is copied, verified and rolled back on any problem). Servers already running from another program are detected, shown as "Running elsewhere", and never stopped by CombatHosting.
+- **Ports.** New servers get a free port, and you can choose one yourself when creating, importing or editing a server (1-65535). A port already taken by another program or another server is refused with a clear message and a free suggestion.
 - **Scheduled backups** per server: choose the interval and how many to keep. Backups pause world saving for a consistent copy, and you can restore with one click.
 - **Live CPU and RAM** usage for every server.
 - **Console** with command history, plus **Players** (whitelist, operators, bans), **Mods**, **Options** (memory, Java, server.properties) and **Files**.
