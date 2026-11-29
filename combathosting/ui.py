@@ -148,7 +148,7 @@ class NewServerDialog(QDialog):
         rr.addWidget(self.ram); rr.addWidget(muted(f"GB max. This computer has {tot} GB; 2-4 GB is plenty for a few friends.")); rr.addStretch()
         form.addRow("RAM", rr)
         self.seed = QLineEdit(); self.seed.setPlaceholderText("blank = random"); form.addRow("World seed", self.seed)
-        pr = QHBoxLayout(); self.port = QSpinBox(); self.port.setRange(1024, 65535); self.port.setValue(win.free_port())
+        pr = QHBoxLayout(); self.port = QSpinBox(); self.port.setRange(1, 65535); self.port.setValue(win.free_port())
         pr.addWidget(self.port); pr.addWidget(btn("Auto", "ghost", lambda: self.port.setValue(win.free_port())))
         pr.addWidget(muted("picked automatically: free and not used by your other servers")); pr.addStretch()
         form.addRow("Port", pr)
@@ -196,12 +196,13 @@ class NewServerDialog(QDialog):
         if not self.eula.isChecked():
             return msg(self, "You need to accept the Minecraft EULA to run a server. Tick the box (and read it with the link if you like).")
         port = self.port.value()
-        used = self.win.used_ports(None)
-        if port in used or not core.port_free(port):
-            fp = self.win.free_port()
-            who = used.get(port, "another program")
-            if choice(self, "Port in use", f"Port {port} is already used by {who}. Use port {fp} instead?", ["Use the free port", "Keep my port"]) == 0:
-                port = fp; self.port.setValue(fp)
+        why = core.port_problem(port, self.win.used_ports(None))
+        if why:
+            fp = core.next_free_port(port, self.win.used_ports(None))
+            if choice(self, "Port is taken", f"{why}\n\nUse the free port {fp}, or go back and choose another one.",
+                      [f"Use port {fp}", "Choose another port"]) != 0:
+                return None
+            port = fp; self.port.setValue(fp)
         ram = self.ram.value()
         return {"dir": str(d), "root": self.root, "version": ver, "fabric": self.fab.isChecked(), "fabric_api": self.api.isChecked(),
                 "min_ram": min(2, ram), "max_ram": ram, "seed": seed, "port": port, "motd": name}
@@ -245,6 +246,98 @@ class NewServerDialog(QDialog):
         if self.prog and not self.prog.get("done"):
             return
         super().reject()
+
+
+class ImportDialog(QDialog):
+    """Import a server folder: keep it in place or move it into the servers folder, and optionally choose its port."""
+
+    def __init__(self, win, d: Path, root: Path, can_move: bool, existing, used: dict):
+        super().__init__(win)
+        self.win, self.d, self.root, self.used, self.existing = win, d, root, used, existing
+        self.props = core.read_props(d)
+        self.cur_port = core.parse_port(self.props.get("server-port", "25565")) or 25565
+        self.running = bool(existing is not None and (existing.running or existing.external_pid))
+        self.mode, self.port = "keep", None
+        self.setWindowTitle("Import a server"); self.setMinimumWidth(600); self.setModal(True)
+        v = QVBoxLayout(self); v.setContentsMargins(22, 20, 22, 18); v.setSpacing(12)
+        h = QLabel(f"Import '{d.name}'"); h.setFont(T.font(16, True)); v.addWidget(h)
+        v.addWidget(muted(str(d)))
+        # --- where should it live
+        c, l = card("Where should it live?")
+        self.r_keep = QRadioButton("Keep it where it is"); self.r_keep.setChecked(True)
+        l.addWidget(self.r_keep); l.addWidget(muted("CombatHosting uses the folder in place. Nothing is copied or moved."))
+        self.r_move = QRadioButton("Move it into the CombatHosting servers folder")
+        l.addWidget(self.r_move)
+        l.addWidget(muted(f"The whole folder is moved to:\n{root / d.name}\nSo all your servers live in one place." if can_move
+                          else "Not possible here: your servers folder is inside this folder."))
+        self.r_move.setEnabled(can_move)
+        if can_move and self.running:
+            l.addWidget(muted("This server looks like it is running, so it can't be moved until it is stopped."))
+        v.addWidget(c)
+        # --- port
+        c, l = card("Port")
+        self.r_pkeep = QRadioButton(f"Keep the server's current port ({self.cur_port})"); self.r_pkeep.setChecked(True)
+        l.addWidget(self.r_pkeep)
+        pr = QHBoxLayout(); self.r_pset = QRadioButton("Choose a port:"); pr.addWidget(self.r_pset)
+        self.spin = QSpinBox(); self.spin.setRange(1, 65535); self.spin.setValue(self.cur_port); self.spin.setEnabled(False); pr.addWidget(self.spin)
+        self.b_free = btn("Suggest a free port", "ghost", self.suggest); self.b_free.setEnabled(False); pr.addWidget(self.b_free); pr.addStretch()
+        l.addLayout(pr)
+        self.note = QLabel(""); self.note.setWordWrap(True); self.note.setObjectName("portnote"); l.addWidget(self.note)
+        self.b_use = btn("", "ghost", self.use_suggested); self.b_use.setVisible(False)
+        ur = QHBoxLayout(); ur.addWidget(self.b_use); ur.addStretch(); l.addLayout(ur)
+        v.addWidget(c)
+        br = QHBoxLayout(); br.addStretch()
+        br.addWidget(btn("Cancel", None, self.reject))
+        self.b_ok = btn("Import", "primary", self.accept); br.addWidget(self.b_ok); v.addLayout(br)
+        self.r_pset.toggled.connect(self.refresh); self.spin.valueChanged.connect(self.refresh)
+        self.r_move.toggled.connect(self.refresh)
+        self.suggested = 0
+        self.refresh()
+
+    def _problem(self):
+        n = self.spin.value()
+        # An unchanged port of a server that is running right now is its own, so don't bind-test it.
+        return core.port_problem(n, self.used, self.props, skip_bind=(n == self.cur_port and self.running))
+
+    def refresh(self, *_):
+        choose = self.r_pset.isChecked()
+        self.spin.setEnabled(choose); self.b_free.setEnabled(choose)
+        self.b_ok.setText("Move and import" if self.r_move.isChecked() else "Import")
+        self.b_use.setVisible(False); self.b_ok.setEnabled(True)
+        if choose:
+            why = self._problem()
+            if why:
+                self.suggested = core.next_free_port(self.spin.value(), self.used)
+                self.note.setText(why + f"\nPick another port, or use the free port {self.suggested}.")
+                self.note.setStyleSheet(f"color:{T.DANGER}")
+                self.b_use.setText(f"Use port {self.suggested}"); self.b_use.setVisible(True); self.b_ok.setEnabled(False)
+            else:
+                self.note.setText(f"Port {self.spin.value()} is free. It will be written to server.properties.")
+                self.note.setStyleSheet(f"color:{T.OK}")
+        else:
+            other = self.used.get(self.cur_port)
+            if other:
+                self.note.setText(f"Heads up: port {self.cur_port} is also set for your server '{other}'. Choose a port if you want to run both.")
+                self.note.setStyleSheet(f"color:{T.WARN}")
+            else:
+                self.note.setText("")
+        self._repolish()
+
+    def _repolish(self):
+        self.b_ok.style().unpolish(self.b_ok); self.b_ok.style().polish(self.b_ok)  # disabled look must follow the state
+
+    def suggest(self):
+        self.spin.setValue(core.next_free_port(self.spin.value() - 1 if self.spin.value() > 1 else 1, self.used))
+
+    def use_suggested(self):
+        self.spin.setValue(self.suggested)
+
+    def accept(self):
+        if self.r_pset.isChecked() and self._problem():
+            return self.refresh()
+        self.mode = "move" if self.r_move.isChecked() else "keep"
+        self.port = self.spin.value() if self.r_pset.isChecked() else None
+        super().accept()
 
 
 class ServerChip(QPushButton):
@@ -436,7 +529,8 @@ class MainWindow(QMainWindow):
         self.s_ab_last = muted(""); l.addWidget(self.s_ab_last); l.addStretch()
         l.addWidget(btn("Backups", "ghost", lambda: self.show_page("Backups"))); g.addWidget(c, 2, 1)
         c, l = card("Folder"); self.s_dir = muted(""); self.s_dir.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); l.addWidget(self.s_dir); l.addStretch()
-        l.addWidget(btn("Open folder", "ghost", lambda: self.cur and core.open_path(self.cur.dir))); g.addWidget(c, 2, 2)
+        l.addWidget(btn("Open folder", "ghost", lambda: self.cur and core.open_path(self.cur.dir)))
+        self.s_move = btn("Move into servers folder", "ghost", lambda: self.move_linked(self.cur)); l.addWidget(self.s_move); g.addWidget(c, 2, 2)
         for i in range(3):
             g.setColumnStretch(i, 1)
         v.addLayout(g); v.addStretch()
@@ -516,7 +610,7 @@ class MainWindow(QMainWindow):
         l.addWidget(btn("Save backup schedule", "primary", self.save_backup_cfg)); g.addWidget(c, 0, 1)
         c, l = card("Server settings"); f = QFormLayout()
         self.o_motd = QLineEdit(); f.addRow("Message (MOTD)", self.o_motd)
-        pr = QHBoxLayout(); self.o_port = QSpinBox(); self.o_port.setRange(1024, 65535); pr.addWidget(self.o_port)
+        pr = QHBoxLayout(); self.o_port = QSpinBox(); self.o_port.setRange(1, 65535); pr.addWidget(self.o_port)
         pr.addWidget(btn("Pick a free port", "ghost", lambda: self.o_port.setValue(self.free_port(self.cur)))); pr.addStretch(); f.addRow("Port", pr)
         self.o_maxp = QSpinBox(); self.o_maxp.setRange(1, 1000); f.addRow("Max players", self.o_maxp)
         self.o_diff = QComboBox(); self.o_diff.addItems(["peaceful", "easy", "normal", "hard"]); f.addRow("Difficulty", self.o_diff)
@@ -685,7 +779,8 @@ class MainWindow(QMainWindow):
         m.addAction("Rename...", lambda: self.rename_server(s))
         m.addAction("Open folder", lambda: core.open_path(s.dir))
         if s.linked:
-            m.addSeparator(); m.addAction("Remove from list (keeps files)", lambda: self.unlink_server(s))
+            m.addSeparator(); m.addAction("Move into servers folder...", lambda: self.move_linked(s))
+            m.addAction("Remove from list (keeps files)", lambda: self.unlink_server(s))
         m.exec(pos)
 
     def rename_server(self, s):
@@ -719,6 +814,17 @@ class MainWindow(QMainWindow):
             s.dir, s.name = str(new), name; self.cfg.save()
         self.scan(); self.rebuild_chips(); self.select(s)
 
+    def move_linked(self, s):
+        """Move an already-linked server into the servers folder (same safety checks as importing)."""
+        if not s:
+            return
+        root = Path(self.cfg.root_folder).resolve(); d = Path(s.dir).resolve()
+        if core._is_inside(root, d):
+            return msg(self, "Your servers folder is inside this server's folder, so it can't be moved.")
+        if choice(self, "Move server", f"Move '{s.name}' into the servers folder?\n\nFrom:\n{d}\nTo:\n{root / d.name}", ["Move", "Cancel"]) != 0:
+            return
+        self._move_into_root(d, root, s)
+
     def unlink_server(self, s):
         if s.running:
             return msg(self, "Stop it first.")
@@ -742,31 +848,46 @@ class MainWindow(QMainWindow):
                     return
             if d.parent == root:
                 self.scan(); self.rebuild_chips(); return
-        can_move = not core._is_inside(root, d)
-        if can_move:
-            how = choice(self, "Import a server",
-                         f"How should CombatHosting add '{d.name}'?\n\n"
-                         f"Keep it where it is: uses the folder in place:\n{d}\n\n"
-                         f"Move into servers folder: moves the whole folder into\n{root}\nso all your servers live in one place.",
-                         ["Keep it where it is", "Move into servers folder", "Cancel"], [None, "ghost", None])
+        if existing is not None:
+            existing.update_external()
+        dlg = ImportDialog(self, d, root, not core._is_inside(root, d), existing, self.used_ports(existing))
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dlg.mode == "move":
+            self._move_into_root(d, root, existing, dlg.port)
+        elif existing is not None:
+            if dlg.port is not None:
+                self._write_port(existing.path, dlg.port)
+                self.refresh_page()
+                msg(self, f"That server is already in the list. Its port was set to {dlg.port}.")
+            else:
+                msg(self, "That server is already in the list.")
         else:
-            how = 0 if choice(self, "Import a server", f"'{d.name}' can only stay where it is, because your servers folder is inside it.",
-                              ["Keep it where it is", "Cancel"]) == 0 else 2
-        if how == 0:
-            if existing is not None:
-                return msg(self, "That server is already in the list.")
-            self._link_in_place(d)
-        elif how == 1:
-            self._move_into_root(d, root, existing)
+            self._link_in_place(d, dlg.port)
 
-    def _link_in_place(self, d):
+    def _write_port(self, path, port):
+        """Write server-port (keeping a .bak of server.properties). Returns '' or an error text."""
+        try:
+            f = Path(path) / "server.properties"
+            if f.exists():
+                shutil.copy2(f, str(f) + ".bak")
+            core.set_server_port(path, port)
+            return ""
+        except Exception as e:
+            msg(self, f"Couldn't write the port to server.properties: {e}")
+            return str(e)
+
+    def _link_in_place(self, d, port=None):
         name = d.name if core.valid_server_name(d.name) else "Imported server"
         self.cfg.linked.append({"path": str(d), "name": name}); self.cfg.save()
+        extra = ""
+        if port is not None and not self._write_port(d, port):
+            extra = f"\n\nIts port is now {port} (written to server.properties; applies the next time it starts)."
         self.scan(); self.rebuild_chips()
         s = next((x for x in self.servers if x.dir == str(d)), None)
         if s:
             self._intro_log(s); self.request_switch(s)
-            msg(self, f"'{name}' was added. Its files stay in:\n{d}\n\nIf it is already running from another program, CombatHosting shows it as 'Running elsewhere' and won't touch it.")
+            msg(self, f"'{name}' was added. Its files stay in:\n{d}{extra}\n\nIf it is already running from another program, CombatHosting shows it as 'Running elsewhere' and won't touch it.")
 
     def _ask_move_name(self, d, root):
         """Folder name to use inside the servers folder; asks when the name is taken. None = cancelled."""
@@ -815,7 +936,7 @@ class MainWindow(QMainWindow):
         box.close()
         return res.get("warn", ""), res.get("err", "")
 
-    def _move_into_root(self, d, root, existing):
+    def _move_into_root(self, d, root, existing, port=None):
         reason = ""
         if existing is not None and existing.running:
             reason = "CombatHosting is running this server right now."
@@ -829,7 +950,7 @@ class MainWindow(QMainWindow):
                        "Stop the server and try again, or add it where it is.",
                        ["Add it where it is" if existing is None else "OK", "Cancel"] if existing is None else ["OK"])
             if c == 0 and existing is None:
-                self._link_in_place(d)
+                self._link_in_place(d, port)
             return
         name = self._ask_move_name(d, root)
         if name is None:
@@ -845,7 +966,7 @@ class MainWindow(QMainWindow):
                        f"{err}\n\nYour server is still at:\n{d}",
                        ["Add it where it is", "Cancel"] if existing is None else ["OK"])
             if c == 0 and existing is None:
-                self._link_in_place(d)
+                self._link_in_place(d, port)
             return
         keep = [core._norm(d), core._norm(new)]
         self.cfg.linked = [x for x in self.cfg.linked if core._norm(x["path"]) not in keep]
@@ -857,6 +978,8 @@ class MainWindow(QMainWindow):
         if s:
             self._intro_log(s); self.request_switch(s)
         text = f"'{name}' was moved into your servers folder.\n\nNew location:\n{new}"
+        if port is not None and not self._write_port(new, port):
+            text += f"\n\nIts port is now {port}."
         if warn:
             text += "\n\n" + warn
         msg(self, text, "Server moved")
@@ -964,7 +1087,7 @@ class MainWindow(QMainWindow):
         c = s.cfg
         self.s_ab.setText(f"Every {c['BackupIntervalMin']} min, keep {c['BackupKeep']}" if c["AutoBackup"] else "Off")
         self.s_ab_last.setText(s.last_backup_msg)
-        self.s_dir.setText(s.dir)
+        self.s_dir.setText(s.dir); self.s_move.setVisible(bool(s.linked))
 
     def copy_text(self, text, b=None):
         QGuiApplication.clipboard().setText(text)
@@ -1010,7 +1133,7 @@ class MainWindow(QMainWindow):
                        ["Use port %d" % fp, "Cancel"])
             if r != 0:
                 return
-            core.save_props(s.path, {"server-port": str(fp)})
+            core.set_server_port(s.path, fp)
         java = self.pick_java(s)
         if not java:
             return
@@ -1394,13 +1517,19 @@ class MainWindow(QMainWindow):
         port = self.o_port.value()
         if port != s.port():
             used = self.used_ports(s)
-            if port in used:
-                return msg(self, f"Port {port} is used by '{used[port]}'. Pick another (or use 'Pick a free port').")
+            why = core.port_problem(port, used, s.props())
+            if why:
+                fp = core.next_free_port(port, used)
+                if choice(self, "Port is taken", f"{why}\n\nUse the free port {fp}, or go back and choose another one.",
+                          [f"Use port {fp}", "Choose another port"]) != 0:
+                    return
+                port = fp; self.o_port.setValue(fp)
         motd = self.o_motd.text()
         if re.search(r"[^\x20-\x7E\u00A0-\u00FF§]", motd):
             return msg(self, "The message can only use normal characters.")
         self.backup_file(s, "server.properties")
-        core.save_props(s.path, {"motd": motd, "server-port": str(port), "max-players": str(self.o_maxp.value()),
+        core.set_server_port(s.path, port)
+        core.save_props(s.path, {"motd": motd, "max-players": str(self.o_maxp.value()),
                                  "difficulty": self.o_diff.currentText(), "gamemode": self.o_mode.currentText(),
                                  "pvp": str(self.o_pvp.isChecked()).lower(), "hardcore": str(self.o_hc.isChecked()).lower(),
                                  "enable-command-block": str(self.o_cb.isChecked()).lower(), "online-mode": str(self.o_online.isChecked()).lower(),
