@@ -348,7 +348,7 @@ class ServerChip(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(48)
         self.setFont(T.font(10, True))
-        self.setFixedWidth(max(150, min(250, self.fontMetrics().horizontalAdvance(srv.name) + 70)))
+        self.setFixedWidth(max(205 if srv.linked else 170, min(250, self.fontMetrics().horizontalAdvance(srv.name) + 70)))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(lambda pt: win.server_menu(srv, self.mapToGlobal(pt)))
         self.clicked.connect(lambda: win.request_switch(srv))
@@ -443,6 +443,7 @@ class MainWindow(QMainWindow):
         first = next((s for s in self.servers if s.dir == cfg.last_server), None) or (self.servers[0] if self.servers else None)
         self.select(first)
         self.timer = QTimer(self); self.timer.timeout.connect(self.on_tick); self.timer.start(200)
+        self.poller = core.PlayerPoller(lambda: list(self.servers)); self.poller.start()
         if cfg.check_updates and not os.environ.get("CH_NO_UPDATE_CHECK"):
             QTimer.singleShot(1500, lambda: self.start_update_check(False))
 
@@ -507,7 +508,8 @@ class MainWindow(QMainWindow):
         c, l = card("Status"); self.s_status = QLabel("Offline"); self.s_status.setFont(T.font(15, True)); l.addWidget(self.s_status)
         self.s_status_note = muted(""); l.addWidget(self.s_status_note); l.addStretch(); g.addWidget(c, 0, 0)
         c, l = card("Players"); self.s_players = QLabel("-"); self.s_players.setFont(T.font(15, True)); l.addWidget(self.s_players)
-        self.s_players_names = muted(""); l.addWidget(self.s_players_names); l.addStretch()
+        self.s_players_names = muted(""); l.addWidget(self.s_players_names)
+        self.s_players_live = muted(""); self.s_players_live.setStyleSheet(f"color:{T.MUTED}; font-size:8pt"); l.addWidget(self.s_players_live); l.addStretch()
         l.addWidget(btn("Manage players", "ghost", lambda: self.show_page("Players"))); g.addWidget(c, 0, 1)
         c, l = card("Software"); self.s_soft = QLabel("-"); self.s_soft.setFont(T.font(13, True)); l.addWidget(self.s_soft)
         self.s_ver = muted(""); l.addWidget(self.s_ver); l.addStretch(); l.addWidget(btn("Mods", "ghost", lambda: self.show_page("Mods"))); g.addWidget(c, 0, 2)
@@ -712,11 +714,14 @@ class MainWindow(QMainWindow):
         if s.running:
             if s.stopping:
                 return "Stopping...", T.WARN
-            if s.ready:
-                return f"Online  {len(s.online)} playing", T.OK
+            n = s.online_count()
+            if s.ready or n is not None:
+                return (f"Online  {n} / {s.max_players()}" if n is not None else "Online"), T.OK
             return "Starting...", T.WARN
         if s.external_pid:
-            return ("Running (left over)", T.EXT) if s.external_mine else ("Running elsewhere", T.EXT)
+            label = "Running (left over)" if s.external_mine else "Running elsewhere"
+            n = s.online_count()
+            return (f"{label}  {n} / {s.max_players()}" if n is not None else label), T.EXT
         if s.java_job and not s.java_job.get("done"):
             return "Installing Java...", T.WARN
         return "Offline", T.DANGER
@@ -1062,13 +1067,26 @@ class MainWindow(QMainWindow):
         else:
             self.s_power.setText("Start"); self.s_power.setObjectName("primary"); self.s_power.setEnabled(True)
         repolish(self.s_power)
-        maxp = s.prop("max-players", "20")
-        if s.running and s.ready:
-            self.s_players.setText(f"{len(s.online)} / {maxp}")
-            self.s_players_names.setText(", ".join(s.online) if s.online else "Nobody online")
+        maxp = s.max_players()
+        n = s.online_count()
+        lv = s.live_info()
+        if n is not None:
+            names = s.players_now()
+            self.s_players.setText(f"{n} / {maxp}")
+            if n == 0:
+                self.s_players_names.setText("Nobody online")
+            elif names:
+                self.s_players_names.setText(", ".join(names) + (f" +{n - len(names)} more" if n > len(names) else ""))
+            else:
+                self.s_players_names.setText(f"{n} online (this server doesn't share player names)")
+            self.s_players_live.setText(f"Live from the server, updated {max(0, int(time.time() - lv['ts']))}s ago" if lv else "From the console log")
         else:
             self.s_players.setText(f"- / {maxp}")
-            self.s_players_names.setText("Shown while the server runs here" if not s.external_pid else "Player list isn't available for servers started elsewhere")
+            if s.running or s.external_pid:
+                self.s_players_names.setText("Starting..." if s.running and not s.ready else "Waiting for the server to answer...")
+            else:
+                self.s_players_names.setText("Offline")
+            self.s_players_live.setText("")
         self.s_soft.setText(s.software()); self.s_ver.setText(f"Minecraft {s.mc_version()}")
         port = s.port()
         for ip, lab in self.addr_rows:
@@ -1351,7 +1369,7 @@ class MainWindow(QMainWindow):
     def refresh_players(self):
         s = self.cur
         self.wl_toggle.setChecked(s.prop("white-list", "false").lower() == "true")
-        self.plists["online"].clear(); self.plists["online"].addItems(s.online if s.running else [])
+        self.plists["online"].clear(); self.plists["online"].addItems(s.players_now())
         for key, f in LIST_FILES.items():
             lw = self.plists[key]; lw.clear()
             for e in core.read_json_list(s, f):
@@ -1765,7 +1783,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------ closing
     def closeEvent(self, e):
         if self.force_close:
-            self.timer.stop()
+            self.timer.stop(); self.poller.stop()
             for s in self.servers:
                 if s.was_running and not s.running:
                     s.was_running = False

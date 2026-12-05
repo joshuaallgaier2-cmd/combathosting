@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -680,6 +681,106 @@ def move_server_folder(src, dst) -> str:
     return ""
 
 
+# ---------------------------------------------------------------- live player counts (Server List Ping)
+def _varint(n: int) -> bytes:
+    n &= 0xFFFFFFFF
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _read_varint(sock) -> int:
+    n = 0
+    for i in range(5):
+        b = sock.recv(1)
+        if not b:
+            raise ConnectionError("closed")
+        n |= (b[0] & 0x7F) << (7 * i)
+        if not b[0] & 0x80:
+            return n
+    raise ValueError("bad varint")
+
+
+def _read_exact(sock, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(min(65536, n - len(buf)))
+        if not chunk:
+            raise ConnectionError("closed")
+        buf += chunk
+    return bytes(buf)
+
+
+def ping_server(host: str, port: int, timeout: float = 1.5):
+    """Minecraft Server List Ping (the same request the multiplayer menu sends; it does not join or log in).
+    Returns {"online", "max", "names", "version"} or None when the server doesn't answer (offline, still starting, status disabled)."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout) as s:
+            s.settimeout(timeout)
+            hb = host.encode("utf-8")
+            hs = b"\x00" + _varint(-1) + _varint(len(hb)) + hb + int(port).to_bytes(2, "big") + _varint(1)
+            s.sendall(_varint(len(hs)) + hs + b"\x01\x00")
+            _read_varint(s)  # packet length
+            if _read_varint(s) != 0:
+                return None
+            n = _read_varint(s)
+            if not 0 < n < 4_000_000:
+                return None
+            j = json.loads(_read_exact(s, n).decode("utf-8", errors="replace"))
+        pl = j.get("players") or {}
+        names = [x.get("name") for x in (pl.get("sample") or []) if isinstance(x, dict) and x.get("name")]
+        names = [n for n in names if not n.startswith("\u00a7") and not n.lower().startswith("anonymous player")]
+        return {"online": int(pl.get("online", 0)), "max": int(pl.get("max", 0)), "names": names,
+                "version": str((j.get("version") or {}).get("name", ""))}
+    except Exception:
+        return None
+
+
+class PlayerPoller(threading.Thread):
+    """Background thread: every few seconds pings each server that is running (here or elsewhere) and stores the answer in
+    server.live. Never touches the UI and never talks to the server beyond the list ping."""
+
+    def __init__(self, get_servers, interval: float = 3.0):
+        super().__init__(daemon=True, name="player-poller")
+        self.get_servers, self.interval = get_servers, interval
+        self.stop_event = threading.Event()
+
+    def poll_one(self, s) -> None:
+        try:
+            if not (s.running or s.external_pid):
+                s.live = None
+                return
+            props = s.props()
+            ip = (props.get("server-ip") or "").strip()
+            host = "127.0.0.1" if ip in ("", "0.0.0.0", "::") else ip
+            port = parse_port(props.get("server-port", "25565")) or 25565
+            r = ping_server(host, port)
+            if r is None:
+                s.live = None
+            else:
+                r["ts"] = time.time()
+                s.live = r
+        except Exception:
+            s.live = None
+
+    def run(self):
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            while not self.stop_event.is_set():
+                t0 = time.time()
+                try:
+                    list(ex.map(self.poll_one, list(self.get_servers())))
+                except Exception:
+                    pass
+                self.stop_event.wait(max(0.5, self.interval - (time.time() - t0)))
+
+    def stop(self):
+        self.stop_event.set()
+
+
 class Server:
     def __init__(self, d: str, name: str, linked: bool):
         self.dir = str(d)
@@ -693,6 +794,7 @@ class Server:
         self.was_running = False
         self.restart_after_stop = False
         self.online: list[str] = []
+        self.live: dict | None = None  # latest list-ping answer (set by PlayerPoller)
         self.backup: dict | None = None
         self.last_backup_msg = ""
         self.refresh_at = 0.0
@@ -751,6 +853,38 @@ class Server:
         if j == "server.jar":
             return "Vanilla"
         return sw or "Custom"
+
+    LIVE_MAX_AGE = 15.0
+
+    def live_info(self):
+        """Latest ping answer if it is fresh, else None."""
+        lv = self.live
+        if not (self.running or self.external_pid):
+            return None
+        return lv if lv and time.time() - lv.get("ts", 0) <= self.LIVE_MAX_AGE else None
+
+    def online_count(self):
+        """Players online right now, or None when unknown (offline, starting, or the server doesn't answer)."""
+        lv = self.live_info()
+        if lv:
+            return lv["online"]
+        return len(self.online) if (self.running and self.ready) else None
+
+    def max_players(self) -> str:
+        lv = self.live_info()
+        if lv and lv["max"] > 0:
+            return str(lv["max"])
+        return self.prop("max-players", "20")
+
+    def players_now(self) -> list:
+        """Names of the players online. The console log (complete) wins when it agrees with the live count; otherwise the
+        ping's sample (vanilla shows at most 12; some servers hide names)."""
+        lv = self.live_info()
+        if lv:
+            if self.running and self.online and len(self.online) == lv["online"]:
+                return list(self.online)
+            return list(lv["names"])
+        return list(self.online) if self.running else []
 
     def is_fabric(self) -> bool:
         return self.jar() == "fabric-server-launch.jar"
